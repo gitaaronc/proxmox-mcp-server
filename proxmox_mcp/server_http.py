@@ -8,6 +8,8 @@ differs: MCP streamable HTTP at /mcp, served by uvicorn.
 Configuration (environment variables), on top of server.py's PROXMOX_* variables:
     MCP_HTTP_HOST           Bind address (default: 127.0.0.1)
     MCP_HTTP_PORT           Bind port (default: 8811)
+    MCP_TLS_CERTFILE        PEM server certificate chain (optional; requires key)
+    MCP_TLS_KEYFILE         PEM private key (optional; requires certificate)
     MCP_AUTH_TOKEN          Bearer token clients must send (an admin token named "default").
     MCP_AUTH_TOKENS         Several tokens with roles: name:role:token,... (see auth.py)
     MCP_AUTH_TOKENS_FILE    The same, one "name role token" per line
@@ -25,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import os
+import ssl
 import sys
 from collections.abc import AsyncIterator
 
@@ -43,7 +46,9 @@ from .server import _validate_config, app, pdm, proxmox, startup_summary, tls_wa
 
 # Clients reach a loopback-bound server under these Host/Origin values.
 _LOOPBACK_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
-_LOOPBACK_ORIGINS = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+_LOOPBACK_ORIGINS = [
+    f"{scheme}://{host}" for scheme in ("http", "https") for host in _LOOPBACK_HOSTS
+]
 
 
 def is_loopback(host: str) -> bool:
@@ -148,6 +153,19 @@ def build_asgi_app(
     )
 
 
+def http_tls_options() -> dict[str, str]:
+    """Validate optional inbound TLS before starting the listener."""
+    cert = os.getenv("MCP_TLS_CERTFILE")
+    key = os.getenv("MCP_TLS_KEYFILE")
+    if cert is None and key is None:
+        return {}
+    if not cert or not key:
+        raise ValueError("Set both MCP_TLS_CERTFILE and MCP_TLS_KEYFILE to enable HTTPS")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certfile=cert, keyfile=key, password="")
+    return {"ssl_certfile": cert, "ssl_keyfile": key}
+
+
 def run() -> None:
     _validate_config()
     host = os.getenv("MCP_HTTP_HOST", "127.0.0.1")
@@ -160,6 +178,7 @@ def run() -> None:
             os.getenv("MCP_AUTH_TOKEN"),
         )
         check_http_config(host, principals, allow_no_auth)
+        tls_options = http_tls_options()
     except (ValueError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -174,9 +193,12 @@ def run() -> None:
     print(startup_summary(), file=sys.stderr)
     for warning in tls_warnings():
         print(warning, file=sys.stderr)
-    print(f"Listening on http://{host}:{port}/mcp ({mode})", file=sys.stderr)
+    scheme = "https" if tls_options else "http"
+    print(f"Listening on {scheme}://{host}:{port}/mcp ({mode})", file=sys.stderr)
     print("=" * 60, file=sys.stderr)
-    uvicorn.run(build_asgi_app(host, principals=principals), host=host, port=port)
+    uvicorn.run(
+        build_asgi_app(host, principals=principals), host=host, port=port, **tls_options
+    )
 
 
 if __name__ == "__main__":
